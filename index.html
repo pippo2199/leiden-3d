@@ -1,0 +1,296 @@
+<!DOCTYPE html>
+<html lang="nl">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Leiden 3D — Verkeer & Bouwprojecten</title>
+
+  <!-- CesiumJS via CDN -->
+  <script src="https://cesium.com/downloads/cesiumjs/releases/1.119/Build/Cesium/Cesium.js"></script>
+  <link href="https://cesium.com/downloads/cesiumjs/releases/1.119/Build/Cesium/Widgets/widgets.css" rel="stylesheet" />
+
+  <style>
+    html, body, #cesiumContainer {
+      width: 100%;
+      height: 100%;
+      margin: 0;
+      padding: 0;
+      overflow: hidden;
+      font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    }
+
+    /* Zwevend bedieningspaneel linksboven */
+    #controlPanel {
+      position: absolute;
+      top: 16px;
+      left: 16px;
+      z-index: 10;
+      background: rgba(20, 24, 31, 0.88);
+      color: #f1f5f9;
+      padding: 16px;
+      border-radius: 10px;
+      width: 260px;
+      backdrop-filter: blur(8px);
+      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
+      border: 1px solid rgba(255, 255, 255, 0.1);
+    }
+
+    #controlPanel h1 {
+      margin: 0 0 4px 0;
+      font-size: 18px;
+      font-weight: 700;
+    }
+
+    #controlPanel p.subtitle {
+      margin: 0 0 14px 0;
+      font-size: 12px;
+      color: #94a3b8;
+    }
+
+    .layer-toggle {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      margin-bottom: 10px;
+      cursor: pointer;
+      font-size: 14px;
+      user-select: none;
+    }
+
+    .layer-toggle input {
+      accent-color: #38bdf8;
+      width: 16px;
+      height: 16px;
+      cursor: pointer;
+    }
+
+    .dot {
+      width: 10px;
+      height: 10px;
+      border-radius: 50%;
+      display: inline-block;
+    }
+    .dot-buildings { background: #cbd5e1; }
+    .dot-traffic   { background: #ef4444; }
+    .dot-projects  { background: #3b82f6; }
+
+    #resetViewBtn {
+      width: 100%;
+      margin-top: 8px;
+      padding: 8px 12px;
+      background: #0ea5e9;
+      color: white;
+      border: none;
+      border-radius: 6px;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: background 0.15s;
+    }
+
+    #resetViewBtn:hover {
+      background: #0284c7;
+    }
+
+    #statusBox {
+      margin-top: 12px;
+      padding-top: 10px;
+      border-top: 1px solid rgba(255, 255, 255, 0.12);
+      font-size: 11px;
+      color: #94a3b8;
+      line-height: 1.4;
+    }
+  </style>
+</head>
+<body>
+
+  <div id="cesiumContainer"></div>
+
+  <div id="controlPanel">
+    <h1>Leiden 3D</h1>
+    <p class="subtitle">Verkeershinder &amp; actuele bouwprojecten</p>
+
+    <label class="layer-toggle">
+      <input type="checkbox" id="toggleBuildings" checked />
+      <span class="dot dot-buildings"></span>
+      3D Gebouwen (PDOK)
+    </label>
+
+    <label class="layer-toggle">
+      <input type="checkbox" id="toggleTraffic" checked />
+      <span class="dot dot-traffic"></span>
+      Verkeershinder
+    </label>
+
+    <label class="layer-toggle">
+      <input type="checkbox" id="toggleProjects" checked />
+      <span class="dot dot-projects"></span>
+      Bouwprojecten
+    </label>
+
+    <button id="resetViewBtn">Terug naar Leiden Centrum</button>
+
+    <div id="statusBox">Laden van kaartlagen...</div>
+  </div>
+
+  <script>
+    // Zorgt dat Cesium niet om een betaald Ion-token vraagt
+    Cesium.Ion.defaultAccessToken = undefined;
+
+    // 1. Viewer opzetten met PDOK BRT Achtergrondkaart (grijs)
+    const pdokGrijs = new Cesium.UrlTemplateImageryProvider({
+      url: "https://service.pdok.nl/brt/achtergrondkaart/wmts/v2_0/grijs/EPSG:3857/{z}/{x}/{y}.png",
+      maximumLevel: 19,
+      credit: "Kaartgegevens © Kadaster / PDOK"
+    });
+
+    const viewer = new Cesium.Viewer("cesiumContainer", {
+      baseLayer: new Cesium.ImageryLayer(pdokGrijs),
+      baseLayerPicker: false,
+      geocoder: false,
+      homeButton: false,
+      sceneModePicker: false,
+      navigationHelpButton: false,
+      animation: false,
+      timeline: false,
+      fullscreenButton: true,
+      infoBox: true,
+      selectionIndicator: true
+    });
+
+    // Camera-instellingen voor soepel draaien en zoomen
+    viewer.scene.globe.depthTestAgainstTerrain = false;
+    viewer.scene.skyAtmosphere.show = true;
+
+    // Functie om naar Leiden Centrum te vliegen
+    function flyToLeiden() {
+      viewer.camera.flyTo({
+        destination: Cesium.Cartesian3.fromDegrees(4.4930, 52.1480, 1400),
+        orientation: {
+          heading: Cesium.Math.toRadians(0.0),
+          pitch: Cesium.Math.toRadians(-40.0),
+          roll: 0.0
+        },
+        duration: 1.5
+      });
+    }
+
+    flyToLeiden();
+
+    // Status-helper voor het paneel
+    const statusMessages = [];
+    function updateStatus(msg) {
+      statusMessages.push(msg);
+      document.getElementById("statusBox").innerHTML = statusMessages.join("<br>");
+    }
+
+    let buildingsTileset = null;
+    let trafficDataSource = null;
+    let projectsDataSource = null;
+
+    // 2. 3D Gebouwen inladen (PDOK 3D Basisvoorziening / 3D BAG LoD 2.2)
+    async function load3DBuildings() {
+      try {
+        buildingsTileset = await Cesium.Cesium3DTileset.fromUrl(
+          "https://api.pdok.nl/kadaster/3d-basisvoorziening/ogc/v1_0/collections/gebouwen/3dtiles"
+        );
+
+        // Rustige lichte kleur voor gebouwen met subtiele randen
+        buildingsTileset.style = new Cesium.Cesium3DTileStyle({
+          color: "color('#e2e8f0', 0.95)"
+        });
+
+        viewer.scene.primitives.add(buildingsTileset);
+        updateStatus("✓ 3D Gebouwen geladen");
+      } catch (error) {
+        console.error("Fout bij laden 3D gebouwen:", error);
+        updateStatus("⚠ 3D Gebouwen konden niet laden");
+      }
+    }
+
+    // 3. Verkeershinder inladen (data/verkeer.geojson)
+    async function loadTraffic() {
+      try {
+        trafficDataSource = await Cesium.GeoJsonDataSource.load("data/verkeer.geojson", {
+          stroke: Cesium.Color.fromCssColorString("#ef4444"),
+          strokeWidth: 5,
+          fill: Cesium.Color.fromCssColorString("#ef4444").withAlpha(0.45),
+          markerColor: Cesium.Color.fromCssColorString("#ef4444"),
+          clampToGround: false
+        });
+
+        // Maak lijnen en punten goed zichtbaar boven de grond
+        for (const entity of trafficDataSource.entities.values) {
+          if (entity.polyline) {
+            entity.polyline.width = 6;
+            entity.polyline.material = new Cesium.PolylineGlowMaterialProperty({
+              glowPower: 0.25,
+              color: Cesium.Color.fromCssColorString("#ef4444")
+            });
+          }
+          if (entity.polygon) {
+            entity.polygon.extrudedHeight = 6;
+          }
+        }
+
+        await viewer.dataSources.add(trafficDataSource);
+        updateStatus(`✓ Verkeershinder (${trafficDataSource.entities.values.length} meldingen)`);
+      } catch (error) {
+        console.warn("data/verkeer.geojson nog niet gevonden:", error);
+        updateStatus("• Verkeer: wacht op data/verkeer.geojson");
+      }
+    }
+
+    // 4. Bouwprojecten inladen (data/bouwprojecten.geojson)
+    async function loadProjects() {
+      try {
+        projectsDataSource = await Cesium.GeoJsonDataSource.load("data/bouwprojecten.geojson", {
+          stroke: Cesium.Color.fromCssColorString("#2563eb"),
+          strokeWidth: 3,
+          fill: Cesium.Color.fromCssColorString("#3b82f6").withAlpha(0.4),
+          markerColor: Cesium.Color.fromCssColorString("#3b82f6")
+        });
+
+        // Geef bouwproject-zones een 3D-volume (extrudedHeight)
+        for (const entity of projectsDataSource.entities.values) {
+          if (entity.polygon) {
+            // Gebruik optionele 'hoogte' uit GeoJSON, anders standaard 25 meter
+            const hoogteProp = entity.properties && entity.properties.hoogte
+              ? entity.properties.hoogte.getValue()
+              : 25;
+            entity.polygon.extrudedHeight = hoogteProp;
+            entity.polygon.outline = true;
+            entity.polygon.outlineColor = Cesium.Color.fromCssColorString("#1d4ed8");
+          }
+        }
+
+        await viewer.dataSources.add(projectsDataSource);
+        updateStatus(`✓ Bouwprojecten (${projectsDataSource.entities.values.length} projecten)`);
+      } catch (error) {
+        console.warn("data/bouwprojecten.geojson nog niet gevonden:", error);
+        updateStatus("• Bouw: wacht op data/bouwprojecten.geojson");
+      }
+    }
+
+    // Alles starten
+    load3DBuildings();
+    loadTraffic();
+    loadProjects();
+
+    // 5. Koppeling van de schakelaars in het paneel
+    document.getElementById("toggleBuildings").addEventListener("change", (e) => {
+      if (buildingsTileset) buildingsTileset.show = e.target.checked;
+    });
+
+    document.getElementById("toggleTraffic").addEventListener("change", (e) => {
+      if (trafficDataSource) trafficDataSource.show = e.target.checked;
+    });
+
+    document.getElementById("toggleProjects").addEventListener("change", (e) => {
+      if (projectsDataSource) projectsDataSource.show = e.target.checked;
+    });
+
+    document.getElementById("resetViewBtn").addEventListener("click", flyToLeiden);
+  </script>
+</body>
+</html>
